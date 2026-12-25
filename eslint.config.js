@@ -23,9 +23,6 @@ export default [
         process: 'readonly',
         window: 'readonly',
         document: 'readonly',
-        URL: 'readonly',
-        URLSearchParams: 'readonly',
-        __dirname: 'readonly',
         global: 'readonly',
         vi: 'readonly',
         describe: 'readonly',
@@ -41,7 +38,9 @@ export default [
       '@typescript-eslint': typescript,
     },
     rules: {
-      // TypeScript rules
+      // TypeScript rules (tsc and the plugin replace the core versions)
+      'no-undef': 'off',
+      'no-unused-vars': 'off',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       '@typescript-eslint/explicit-function-return-type': 'off',
       '@typescript-eslint/no-explicit-any': 'warn',

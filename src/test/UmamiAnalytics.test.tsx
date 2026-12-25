@@ -201,6 +201,33 @@ describe('UmamiAnalytics', () => {
     });
   });
 
+  describe('Script Deduplication', () => {
+    const scripts = () =>
+      document.querySelectorAll('script[data-website-id="test-id"]');
+
+    it('adds the script once across remounts and instances', () => {
+      const props = { url: 'https://test.com', websiteId: 'test-id' };
+      const { unmount } = render(<UmamiAnalytics {...props} />);
+      unmount();
+      render(
+        <>
+          <UmamiAnalytics {...props} />
+          <UmamiAnalytics {...props} url="https://test.com/" />
+        </>
+      );
+
+      expect(scripts()).toHaveLength(1);
+    });
+
+    it('handles a trailing slash in the url', () => {
+      render(<UmamiAnalytics url="https://test.com/" websiteId="test-id" />);
+
+      expect(scripts()[0].getAttribute('src')).toBe(
+        'https://test.com/script.js'
+      );
+    });
+  });
+
   describe('Environment Variables', () => {
     it('uses environment variables when props are not provided', async () => {
       Object.defineProperty(process, 'env', {
@@ -335,6 +362,22 @@ describe('UmamiAnalytics', () => {
         expect(script).toBeInTheDocument();
       });
     });
+  });
+
+  describe('Lazy Loading Triggers', () => {
+    it.each(['touchstart', 'pointerdown', 'scroll', 'keydown'])(
+      'loads the script on %s',
+      eventName => {
+        render(
+          <UmamiAnalytics url="https://test.com" websiteId="test-id" lazyLoad />
+        );
+        expect(document.querySelector('script')).toBeNull();
+
+        document.dispatchEvent(new Event(eventName));
+
+        expect(document.querySelectorAll('script')).toHaveLength(1);
+      }
+    );
   });
 
   describe('Error Handling', () => {
