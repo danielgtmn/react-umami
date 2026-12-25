@@ -26,6 +26,7 @@
     "package.json"
   ],
   "homepage": "https://github.com/danielgtmn/react-umami#readme",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
     "node": ">=20.0.0"
   },
@@ -35,7 +36,7 @@
     "clean": "rimraf dist",
     "format": "prettier --write src/**/*.{ts,tsx}",
     "type-check": "tsc --noEmit",
-    "prepare": "husky install",
+    "prepare": "husky",
     "release": "pnpm run build && changeset publish",
     "test": "vitest",
     "test:run": "vitest run",
@@ -98,10 +99,5 @@
   },
   "publishConfig": {
     "access": "public"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
   }
 }
