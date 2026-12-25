@@ -1,3 +1,5 @@
+'use client';
+
 import * as React from 'react';
 import { useEffect, useRef, useCallback, useMemo } from 'react';
 
@@ -246,6 +248,42 @@ export interface PageviewData {
 // eslint-disable-next-line no-unused-vars
 export type UTMFetcher = (utmId: string) => Promise<Partial<PageviewData>>;
 
+// Umami reads UTM parameters from the query string of the tracked URL only
+const addSearchParams = (
+  url: string,
+  params: Record<string, string>
+): string => {
+  const [beforeHash, ...hash] = url.split('#');
+  const [path, ...query] = beforeHash.split('?');
+  const search = new URLSearchParams(query.join('?'));
+  Object.entries(params).forEach(([key, value]) => search.set(key, value));
+
+  return `${path}?${search}` + (hash.length > 0 ? `#${hash.join('#')}` : '');
+};
+
+const buildPageviewPayload = (
+  defaults: Record<string, any>,
+  pageviewData: PageviewData
+): Record<string, any> => {
+  const payload = { ...defaults };
+  const utmParams: Record<string, string> = {};
+
+  Object.entries(pageviewData).forEach(([key, value]) => {
+    if (value === undefined || value === null || value === '') return;
+    if (key.startsWith('utm_')) {
+      utmParams[key] = String(value);
+    } else {
+      payload[key] = value;
+    }
+  });
+
+  if (Object.keys(utmParams).length > 0) {
+    payload.url = addSearchParams(payload.url ?? '', utmParams);
+  }
+
+  return payload;
+};
+
 // Hook for programmatic event and pageview tracking
 export const useUmami = () => {
   const track = useCallback(
@@ -261,16 +299,11 @@ export const useUmami = () => {
     if (typeof window !== 'undefined' && (window as any).umami) {
       if (typeof (window as any).umami.track === 'function') {
         if (pageviewData && Object.keys(pageviewData).length > 0) {
-          // For pageviews with custom data, call track with the data
-          const data = {
-            url:
-              pageviewData.url ||
-              window.location.pathname + window.location.search,
-            title: pageviewData.title || document.title,
-            referrer: pageviewData.referrer || document.referrer,
-            ...pageviewData,
-          };
-          (window as any).umami.track(data);
+          // Umami sends a plain object as is, without the website ID, and the
+          // server rejects it. The callback form lets us extend its defaults.
+          (window as any).umami.track((defaults: Record<string, any>) =>
+            buildPageviewPayload(defaults, pageviewData)
+          );
         } else {
           // For default pageviews, call track without arguments (defaults to current page)
           (window as any).umami.track();
@@ -285,26 +318,15 @@ export const useUmami = () => {
       utmFetcher: UTMFetcher,
       additionalData?: Partial<PageviewData>
     ) => {
+      let utmData: Partial<PageviewData> = {};
       try {
-        const utmData = await utmFetcher(utmId);
-        const pageviewData: PageviewData = {
-          url: window.location.pathname + window.location.search,
-          title: document.title,
-          referrer: document.referrer,
-          utm_id: utmId,
-          ...utmData,
-          ...additionalData,
-        };
-
-        trackPageview(pageviewData);
+        utmData = await utmFetcher(utmId);
       } catch (error) {
+        // Still track the pageview, just without the fetched UTM data
         console.error('[Umami Analytics] Error fetching UTM data:', error);
-        // Fallback to basic pageview tracking
-        trackPageview({
-          utm_id: utmId,
-          ...additionalData,
-        });
       }
+
+      trackPageview({ utm_id: utmId, ...utmData, ...additionalData });
     },
     [trackPageview]
   );
@@ -314,15 +336,7 @@ export const useUmami = () => {
       utmParams: Partial<PageviewData>,
       additionalData?: Partial<PageviewData>
     ) => {
-      const pageviewData: PageviewData = {
-        url: window.location.pathname + window.location.search,
-        title: document.title,
-        referrer: document.referrer,
-        ...utmParams,
-        ...additionalData,
-      };
-
-      trackPageview(pageviewData);
+      trackPageview({ ...utmParams, ...additionalData });
     },
     [trackPageview]
   );

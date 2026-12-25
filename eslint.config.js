@@ -5,6 +5,7 @@ import typescript from '@typescript-eslint/eslint-plugin';
 import typescriptParser from '@typescript-eslint/parser';
 
 export default [
+  { ignores: ['src/test/fixtures/**'] },
   js.configs.recommended,
   {
     files: ['**/*.{js,jsx,ts,tsx}'],
@@ -22,6 +23,9 @@ export default [
         process: 'readonly',
         window: 'readonly',
         document: 'readonly',
+        URL: 'readonly',
+        URLSearchParams: 'readonly',
+        __dirname: 'readonly',
         global: 'readonly',
         vi: 'readonly',
         describe: 'readonly',
