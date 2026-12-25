@@ -77,6 +77,87 @@ const createUmamiConfig = (props: UmamiAnalyticsProps): UmamiConfig => {
   };
 };
 
+interface UmamiTracker {
+  track: {
+    (): void;
+    (eventName: string, eventData?: Record<string, any>): void;
+    (buildPayload: (defaults: TrackerPayload) => TrackerPayload): void;
+  };
+  identify: {
+    (id: string, data?: Record<string, any>): void;
+    (data: Record<string, any>): void;
+  };
+}
+
+type TrackerPayload = Record<string, any>;
+
+interface Page {
+  href: string;
+  title: string;
+}
+
+// `queuedOn` is the page the call was made on, if it had to wait for the script
+type TrackerCall = (tracker: UmamiTracker, queuedOn?: Page) => void;
+
+const MAX_QUEUED_CALLS = 100;
+const queuedCalls: { call: TrackerCall; page: Page }[] = [];
+
+const getTracker = (): UmamiTracker | undefined =>
+  (window as unknown as { umami?: UmamiTracker }).umami;
+
+const flushQueuedCalls = () => {
+  const tracker = getTracker();
+  if (!tracker) return;
+  queuedCalls.splice(0).forEach(({ call, page }) => call(tracker, page));
+};
+
+// Runs the call now, or as soon as the Umami script has loaded
+const withTracker = (call: TrackerCall) => {
+  if (typeof window === 'undefined') return;
+
+  const tracker = getTracker();
+  if (tracker) {
+    flushQueuedCalls();
+    call(tracker);
+  } else if (queuedCalls.length < MAX_QUEUED_CALLS) {
+    queuedCalls.push({
+      call,
+      page: { href: window.location.href, title: document.title },
+    });
+  }
+};
+
+// If the user has navigated since the call was queued, report the original page
+const restorePage = (defaults: TrackerPayload, page?: Page): TrackerPayload => {
+  if (!page || page.href === window.location.href) return defaults;
+
+  const script = document.querySelector('script[data-website-id]');
+  const url = new URL(page.href);
+  if (script?.getAttribute('data-exclude-search') === 'true') url.search = '';
+  if (script?.getAttribute('data-exclude-hash') === 'true') url.hash = '';
+
+  return { ...defaults, url: url.toString(), title: page.title };
+};
+
+const isDevelopment = (): boolean => {
+  try {
+    // Must stay a literal expression, bundlers replace it at build time
+    return process.env.NODE_ENV === 'development';
+  } catch {
+    // No bundler and no `process` in the browser
+    return false;
+  }
+};
+
+const LAZY_LOAD_EVENTS = [
+  'mousemove',
+  'scroll',
+  'click',
+  'keydown',
+  'pointerdown',
+  'touchstart',
+];
+
 const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
   const isLoadedRef = useRef(false);
   const config = createUmamiConfig(props);
@@ -131,8 +212,20 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
       return;
     }
 
+    const src = `${config.url.replace(/\/$/, '')}/script.js`;
+    const isAlreadyOnPage = Array.from(document.scripts).some(
+      existing =>
+        existing.getAttribute('src') === src &&
+        existing.getAttribute('data-website-id') === config.websiteId
+    );
+    if (isAlreadyOnPage) {
+      isLoadedRef.current = true;
+      debugLog('Script is already on the page, skipping');
+      return;
+    }
+
     const script = document.createElement('script');
-    script.src = `${config.url}/script.js`;
+    script.src = src;
     script.defer = true;
     script.setAttribute('data-website-id', config.websiteId);
 
@@ -148,9 +241,16 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
       });
     }
 
+    script.addEventListener('load', () => {
+      debugLog('Analytics script loaded successfully');
+      flushQueuedCalls();
+    });
+    script.addEventListener('error', () => {
+      debugError('Analytics script could not be loaded');
+    });
+
     document.head.appendChild(script);
     isLoadedRef.current = true;
-    debugLog('Analytics script loaded successfully');
   }, [
     config.url,
     config.websiteId,
@@ -162,27 +262,23 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
   ]);
 
   const setupLazyLoading = useCallback(() => {
+    const removeListeners = () => {
+      LAZY_LOAD_EVENTS.forEach(event =>
+        document.removeEventListener(event, handleInteraction)
+      );
+    };
     const handleInteraction = () => {
+      removeListeners();
       loadScript();
-      document.removeEventListener('mousemove', handleInteraction);
-      document.removeEventListener('scroll', handleInteraction);
-      document.removeEventListener('click', handleInteraction);
-      document.removeEventListener('keydown', handleInteraction);
     };
 
-    document.addEventListener('mousemove', handleInteraction, { once: true });
-    document.addEventListener('scroll', handleInteraction, { once: true });
-    document.addEventListener('click', handleInteraction, { once: true });
-    document.addEventListener('keydown', handleInteraction, { once: true });
+    LAZY_LOAD_EVENTS.forEach(event =>
+      document.addEventListener(event, handleInteraction, { passive: true })
+    );
 
     debugLog('Lazy loading setup completed');
 
-    return () => {
-      document.removeEventListener('mousemove', handleInteraction);
-      document.removeEventListener('scroll', handleInteraction);
-      document.removeEventListener('click', handleInteraction);
-      document.removeEventListener('keydown', handleInteraction);
-    };
+    return removeListeners;
   }, [loadScript, debugLog]);
 
   useEffect(() => {
@@ -197,8 +293,7 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
     }
 
     // Check if we should load in current environment
-    const isDevelopment = process.env.NODE_ENV === 'development';
-    if (config.onlyInProduction && isDevelopment) {
+    if (config.onlyInProduction && isDevelopment()) {
       debugLog('Skipping analytics in development mode');
       return;
     }
@@ -245,7 +340,6 @@ export interface PageviewData {
   [key: string]: any;
 }
 
-// eslint-disable-next-line no-unused-vars
 export type UTMFetcher = (utmId: string) => Promise<Partial<PageviewData>>;
 
 // Umami reads UTM parameters from the query string of the tracked URL only
@@ -262,9 +356,9 @@ const addSearchParams = (
 };
 
 const buildPageviewPayload = (
-  defaults: Record<string, any>,
+  defaults: TrackerPayload,
   pageviewData: PageviewData
-): Record<string, any> => {
+): TrackerPayload => {
   const payload = { ...defaults };
   const utmParams: Record<string, string> = {};
 
@@ -288,28 +382,39 @@ const buildPageviewPayload = (
 export const useUmami = () => {
   const track = useCallback(
     (eventName: string, eventData?: Record<string, any>) => {
-      if (typeof window !== 'undefined' && (window as any).umami) {
-        (window as any).umami.track(eventName, eventData);
-      }
+      withTracker((tracker, queuedOn) => {
+        if (queuedOn) {
+          tracker.track(defaults => ({
+            ...restorePage(defaults, queuedOn),
+            name: eventName,
+            data: eventData,
+          }));
+        } else {
+          tracker.track(eventName, eventData);
+        }
+      });
     },
     []
   );
 
   const trackPageview = useCallback((pageviewData?: PageviewData) => {
-    if (typeof window !== 'undefined' && (window as any).umami) {
-      if (typeof (window as any).umami.track === 'function') {
-        if (pageviewData && Object.keys(pageviewData).length > 0) {
-          // Umami sends a plain object as is, without the website ID, and the
-          // server rejects it. The callback form lets us extend its defaults.
-          (window as any).umami.track((defaults: Record<string, any>) =>
-            buildPageviewPayload(defaults, pageviewData)
-          );
-        } else {
-          // For default pageviews, call track without arguments (defaults to current page)
-          (window as any).umami.track();
-        }
+    withTracker((tracker, queuedOn) => {
+      const hasData = pageviewData && Object.keys(pageviewData).length > 0;
+      if (!hasData && !queuedOn) {
+        // Without arguments, Umami tracks the current page
+        tracker.track();
+        return;
       }
-    }
+
+      // Umami sends a plain object as is, without the website ID, and the
+      // server rejects it. The callback form lets us extend its defaults.
+      tracker.track(defaults =>
+        buildPageviewPayload(
+          restorePage(defaults, queuedOn),
+          pageviewData ?? {}
+        )
+      );
+    });
   }, []);
 
   const trackPageviewAsync = useCallback(
@@ -343,17 +448,15 @@ export const useUmami = () => {
 
   const identify = useCallback(
     (idOrData: string | Record<string, any>, data?: Record<string, any>) => {
-      if (typeof window !== 'undefined' && (window as any).umami) {
-        if (typeof idOrData === 'string') {
-          if (data) {
-            (window as any).umami.identify(idOrData, data);
-          } else {
-            (window as any).umami.identify(idOrData);
-          }
+      withTracker(tracker => {
+        if (typeof idOrData !== 'string') {
+          tracker.identify(idOrData);
+        } else if (data) {
+          tracker.identify(idOrData, data);
         } else {
-          (window as any).umami.identify(idOrData);
+          tracker.identify(idOrData);
         }
-      }
+      });
     },
     []
   );

@@ -158,4 +158,73 @@ describe('with the real Umami tracker', () => {
       { type: 'identify', payload: { id: 'user-1', data: { plan: 'pro' } } },
     ]);
   });
+
+  describe('calls made before the script has loaded', () => {
+    const load = () => {
+      startTracker();
+      document
+        .querySelector('script[data-website-id]')
+        ?.dispatchEvent(new Event('load'));
+    };
+    const renderUnloaded = (attributes: Record<string, string> = {}) => {
+      render(
+        <UmamiAnalytics
+          url="https://umami.test"
+          websiteId={WEBSITE_ID}
+          scriptAttributes={{ 'data-auto-track': 'false', ...attributes }}
+        />
+      );
+      return renderHook(() => useUmami()).result.current;
+    };
+
+    it('sends them once, in order, after loading', () => {
+      const { identify, track, trackPageview } = renderUnloaded();
+      identify('user-1');
+      track('early', { a: 1 });
+      trackPageview();
+      expect(sentRequests()).toHaveLength(0);
+
+      load();
+      track('late');
+
+      expect(sentRequests()).toMatchObject([
+        { type: 'identify', payload: { id: 'user-1' } },
+        {
+          type: 'event',
+          payload: { website: WEBSITE_ID, name: 'early', data: { a: 1 } },
+        },
+        { type: 'event', payload: { website: WEBSITE_ID } },
+        { type: 'event', payload: { name: 'late' } },
+      ]);
+      expect(sentRequests()).toHaveLength(4);
+    });
+
+    it('reports the page they were made on', () => {
+      const { trackPageview } = renderUnloaded();
+      trackPageview();
+      window.history.pushState(null, '', '/next');
+      document.title = 'Next page';
+      load();
+
+      expect(sentUrl().pathname + sentUrl().search).toBe('/current?ref=nav');
+      expect(sentRequests()[0].payload.title).toBe('Current page');
+    });
+
+    it('respects data-exclude-search for the original page', () => {
+      const { track } = renderUnloaded({ 'data-exclude-search': 'true' });
+      track('early');
+      window.history.pushState(null, '', '/next');
+      load();
+
+      expect(sentUrl().pathname + sentUrl().search).toBe('/current');
+    });
+
+    it('stops queueing after 100 calls', () => {
+      const { track } = renderUnloaded();
+      for (let i = 0; i < 150; i++) track(`event-${i}`);
+      load();
+
+      expect(sentRequests()).toHaveLength(100);
+    });
+  });
 });

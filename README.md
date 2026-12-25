@@ -80,6 +80,8 @@ function MyComponent() {
 }
 ```
 
+You can call these functions before the Umami script has loaded, for example with `lazyLoad`. Up to 100 calls are kept in memory and sent once the script is ready. If it never loads, they are not sent.
+
 ### Hook API
 
 ```tsx
