@@ -3,7 +3,98 @@
 import * as React from 'react';
 import { useEffect, useRef, useCallback, useMemo } from 'react';
 
-export interface UmamiAnalyticsProps {
+export type BeforeSend = (
+  type: 'event' | 'identify' | 'performance' | 'error',
+  payload: Record<string, any>
+) => BeforeSendResult | Promise<BeforeSendResult>;
+
+type BeforeSendResult = Record<string, any> | null | undefined | false;
+
+/**
+ * Settings of the Umami tracker. They are read once, when the script loads.
+ * Older Umami versions ignore the settings they do not know.
+ */
+export interface UmamiTrackerSettings {
+  /**
+   * Send the data to this address instead of `url`
+   */
+  hostUrl?: string;
+
+  /**
+   * Set to false to turn off all automatic tracking, including clicks and
+   * performance. To send only pageviews yourself, use `autoPageview`.
+   */
+  autoTrack?: boolean;
+
+  /**
+   * Set to false to send pageviews yourself (Umami 3.2+)
+   */
+  autoPageview?: boolean;
+
+  /**
+   * Respect the browser's "Do Not Track" setting
+   */
+  doNotTrack?: boolean;
+
+  /**
+   * Leave the query string out of tracked URLs
+   */
+  excludeSearch?: boolean;
+
+  /**
+   * Leave the hash out of tracked URLs
+   */
+  excludeHash?: boolean;
+
+  /**
+   * Group the collected data under a tag, for example for A/B tests
+   */
+  tag?: string;
+
+  /**
+   * Identify the visitor from the first pageview on (Umami 3.4+).
+   * If the user logs in later, call `identify` from `useUmami`.
+   */
+  distinctId?: string;
+
+  /**
+   * Extra value for the session ID, a new value starts new sessions
+   * (Umami 3.5+, needs ENABLE_CLIENT_SALT on self-hosted servers)
+   */
+  salt?: string;
+
+  /**
+   * Generate the salt from the current time (Umami 3.5+)
+   */
+  saltRotation?: 'hourly' | 'daily' | 'weekly' | 'monthly';
+
+  /**
+   * Collect JavaScript errors (Umami 3.5+)
+   */
+  errors?: boolean;
+
+  /**
+   * Release name reported with errors
+   */
+  release?: string;
+
+  /**
+   * Environment reported with errors, `production` if not set
+   */
+  environment?: string;
+
+  /**
+   * Collect Core Web Vitals (Umami 3.1+)
+   */
+  performance?: boolean;
+
+  /**
+   * Credentials mode for the requests to Umami
+   */
+  fetchCredentials?: 'omit' | 'same-origin' | 'include';
+}
+
+export interface UmamiAnalyticsProps extends UmamiTrackerSettings {
   /**
    * The URL of your Umami instance
    */
@@ -38,7 +129,27 @@ export interface UmamiAnalyticsProps {
   domains?: string[];
 
   /**
-   * Additional script attributes
+   * Name of the tracker script, if the server uses TRACKER_SCRIPT_NAME
+   * @default 'script.js'
+   */
+  scriptName?: string;
+
+  /**
+   * Inspect or change data before it is sent. Return a falsy value to drop it.
+   * Does not apply to session replays and heatmaps.
+   */
+  beforeSend?: BeforeSend;
+
+  /**
+   * Also load the recorder for session replays and heatmaps. Both have to be
+   * enabled in Umami as well. Depending on your users' location, you may need
+   * their consent first.
+   * @default false
+   */
+  recorder?: boolean;
+
+  /**
+   * Additional script attributes. They take precedence over the other props.
    */
   scriptAttributes?: Record<string, string>;
 }
@@ -77,6 +188,56 @@ const createUmamiConfig = (props: UmamiAnalyticsProps): UmamiConfig => {
   };
 };
 
+const SETTING_NAMES: (keyof UmamiTrackerSettings)[] = [
+  'hostUrl',
+  'autoTrack',
+  'autoPageview',
+  'doNotTrack',
+  'excludeSearch',
+  'excludeHash',
+  'tag',
+  'distinctId',
+  'salt',
+  'saltRotation',
+  'errors',
+  'release',
+  'environment',
+  'performance',
+  'fetchCredentials',
+];
+
+const getBeforeSendName = (websiteId: string) => `umamiBeforeSend:${websiteId}`;
+
+// The attributes of the tracker script, `autoTrack` becomes `data-auto-track`
+const createScriptAttributes = (
+  props: UmamiAnalyticsProps,
+  websiteId: string
+): Record<string, string> => {
+  const attributes: Record<string, string> = { 'data-website-id': websiteId };
+
+  if (props.domains && props.domains.length > 0) {
+    attributes['data-domains'] = props.domains.join(',');
+  }
+  SETTING_NAMES.forEach(name => {
+    const value = props[name];
+    if (value === undefined || value === null || value === '') return;
+    const attribute = name.replace(/[A-Z]/g, char => `-${char.toLowerCase()}`);
+    attributes[`data-${attribute}`] = String(value);
+  });
+  if (props.beforeSend) {
+    attributes['data-before-send'] = getBeforeSendName(websiteId);
+  }
+
+  return { ...attributes, ...props.scriptAttributes };
+};
+
+const findScript = (src: string, websiteId: string) =>
+  Array.from(document.scripts).find(
+    script =>
+      script.getAttribute('src') === src &&
+      script.getAttribute('data-website-id') === websiteId
+  );
+
 interface UmamiTracker {
   track: {
     (): void;
@@ -87,6 +248,16 @@ interface UmamiTracker {
     (id: string, data?: Record<string, any>): void;
     (data: Record<string, any>): void;
   };
+  // Umami 3.5+
+  captureException?: (error: unknown, options?: ErrorCaptureOptions) => void;
+}
+
+export interface ErrorCaptureOptions {
+  release?: string;
+  environment?: string;
+  tags?: Record<string, string>;
+  /** Groups errors that belong together */
+  fingerprint?: string[];
 }
 
 type TrackerPayload = Record<string, any>;
@@ -131,7 +302,9 @@ const withTracker = (call: TrackerCall) => {
 const restorePage = (defaults: TrackerPayload, page?: Page): TrackerPayload => {
   if (!page || page.href === window.location.href) return defaults;
 
-  const script = document.querySelector('script[data-website-id]');
+  const script = document.querySelector(
+    'script[data-website-id]:not([src$="/recorder.js"])'
+  );
   const url = new URL(page.href);
   if (script?.getAttribute('data-exclude-search') === 'true') url.search = '';
   if (script?.getAttribute('data-exclude-hash') === 'true') url.hash = '';
@@ -161,6 +334,16 @@ const LAZY_LOAD_EVENTS = [
 const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
   const isLoadedRef = useRef(false);
   const config = createUmamiConfig(props);
+  const baseUrl = config.url.replace(/\/$/, '');
+  const scriptName = (props.scriptName || 'script.js').replace(/^\//, '');
+  const scriptSrc = `${baseUrl}/${scriptName}`;
+  const { beforeSend, hostUrl } = props;
+  const recorder = props.recorder ?? false;
+  const recorderRef = useRef(recorder);
+  // Compared by value, so inline objects and arrays do not trigger the effect
+  const scriptAttributes = JSON.stringify(
+    createScriptAttributes(props, config.websiteId)
+  );
 
   const debugLog = useCallback(
     (message: string, ...args: any[]) => {
@@ -212,34 +395,18 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
       return;
     }
 
-    const src = `${config.url.replace(/\/$/, '')}/script.js`;
-    const isAlreadyOnPage = Array.from(document.scripts).some(
-      existing =>
-        existing.getAttribute('src') === src &&
-        existing.getAttribute('data-website-id') === config.websiteId
-    );
-    if (isAlreadyOnPage) {
+    if (findScript(scriptSrc, config.websiteId)) {
       isLoadedRef.current = true;
       debugLog('Script is already on the page, skipping');
       return;
     }
 
     const script = document.createElement('script');
-    script.src = src;
+    script.src = scriptSrc;
     script.defer = true;
-    script.setAttribute('data-website-id', config.websiteId);
-
-    // Add custom domains if provided
-    if (config.domains && config.domains.length > 0) {
-      script.setAttribute('data-domains', config.domains.join(','));
-    }
-
-    // Add custom attributes if provided
-    if (config.scriptAttributes) {
-      Object.entries(config.scriptAttributes).forEach(([key, value]) => {
-        script.setAttribute(key, value);
-      });
-    }
+    Object.entries(
+      JSON.parse(scriptAttributes) as Record<string, string>
+    ).forEach(([key, value]) => script.setAttribute(key, value));
 
     script.addEventListener('load', () => {
       debugLog('Analytics script loaded successfully');
@@ -252,14 +419,46 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
     document.head.appendChild(script);
     isLoadedRef.current = true;
   }, [
-    config.url,
     config.websiteId,
-    config.domains,
-    config.scriptAttributes,
+    scriptSrc,
+    scriptAttributes,
     debugLog,
     debugError,
     validateConfig,
   ]);
+
+  const loadRecorder = useCallback(() => {
+    const src = `${baseUrl}/recorder.js`;
+    if (!recorderRef.current || findScript(src, config.websiteId)) return;
+
+    const script = document.createElement('script');
+    script.src = src;
+    script.defer = true;
+    script.setAttribute('data-website-id', config.websiteId);
+    if (hostUrl) script.setAttribute('data-host-url', hostUrl);
+    script.addEventListener('error', () => {
+      debugError('Recorder script could not be loaded');
+    });
+
+    document.head.appendChild(script);
+    debugLog('Loading the recorder');
+  }, [baseUrl, hostUrl, config.websiteId, debugLog, debugError]);
+
+  const loadScripts = useCallback(() => {
+    loadScript();
+    if (!recorderRef.current) return;
+
+    // The recorder needs the session of the tracker, so it always comes second
+    if (getTracker()) {
+      loadRecorder();
+    } else {
+      findScript(scriptSrc, config.websiteId)?.addEventListener(
+        'load',
+        loadRecorder,
+        { once: true }
+      );
+    }
+  }, [loadScript, loadRecorder, scriptSrc, config.websiteId]);
 
   const setupLazyLoading = useCallback(() => {
     const removeListeners = () => {
@@ -269,7 +468,7 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
     };
     const handleInteraction = () => {
       removeListeners();
-      loadScript();
+      loadScripts();
     };
 
     LAZY_LOAD_EVENTS.forEach(event =>
@@ -279,9 +478,29 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
     debugLog('Lazy loading setup completed');
 
     return removeListeners;
-  }, [loadScript, debugLog]);
+  }, [loadScripts, debugLog]);
+
+  // Umami looks the function up by name for every request. It stays registered
+  // after an unmount, because the tracker keeps running as well.
+  const beforeSendRef = useRef<BeforeSend | undefined>(undefined);
+  useEffect(() => {
+    const hooks = window as unknown as Record<string, BeforeSend | undefined>;
+    const name = getBeforeSendName(config.websiteId);
+    if (beforeSend) {
+      hooks[name] = beforeSend;
+      const script = findScript(scriptSrc, config.websiteId);
+      if (script && !script.hasAttribute('data-before-send')) {
+        script.setAttribute('data-before-send', name);
+      }
+    } else if (beforeSendRef.current && hooks[name] === beforeSendRef.current) {
+      delete hooks[name];
+    }
+    beforeSendRef.current = beforeSend;
+  }, [beforeSend, config.websiteId, scriptSrc]);
 
   useEffect(() => {
+    recorderRef.current = recorder;
+
     if (config.debug) {
       debugWarn('Debug mode is enabled');
       debugLog('Configuration:', {
@@ -303,12 +522,12 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
       return;
     }
 
-    if (config.lazyLoad) {
+    if (config.lazyLoad && !isLoadedRef.current) {
       debugLog('Setting up lazy loading');
       return setupLazyLoading();
     } else {
       debugLog('Loading analytics script immediately');
-      loadScript();
+      loadScripts();
     }
   }, [
     config.debug,
@@ -320,7 +539,8 @@ const UmamiAnalytics: React.FC<UmamiAnalyticsProps> = React.memo(props => {
     debugWarn,
     validateConfig,
     setupLazyLoading,
-    loadScript,
+    loadScripts,
+    recorder,
   ]);
 
   return null;
@@ -337,7 +557,19 @@ export interface PageviewData {
   utm_term?: string;
   utm_content?: string;
   utm_id?: string;
+  /** Time of the pageview, as a date or in Unix seconds */
+  timestamp?: Date | number;
   [key: string]: any;
+}
+
+// Overrides for a single event
+export interface EventOptions {
+  url?: string;
+  title?: string;
+  referrer?: string;
+  tag?: string;
+  /** Time of the event, as a date or in Unix seconds */
+  timestamp?: Date | number;
 }
 
 export type UTMFetcher = (utmId: string) => Promise<Partial<PageviewData>>;
@@ -355,17 +587,19 @@ const addSearchParams = (
   return `${path}?${search}` + (hash.length > 0 ? `#${hash.join('#')}` : '');
 };
 
-const buildPageviewPayload = (
+const buildPayload = (
   defaults: TrackerPayload,
-  pageviewData: PageviewData
+  overrides: PageviewData | EventOptions
 ): TrackerPayload => {
   const payload = { ...defaults };
   const utmParams: Record<string, string> = {};
 
-  Object.entries(pageviewData).forEach(([key, value]) => {
+  Object.entries(overrides).forEach(([key, value]) => {
     if (value === undefined || value === null || value === '') return;
     if (key.startsWith('utm_')) {
       utmParams[key] = String(value);
+    } else if (value instanceof Date) {
+      payload[key] = Math.floor(value.getTime() / 1000);
     } else {
       payload[key] = value;
     }
@@ -381,11 +615,15 @@ const buildPageviewPayload = (
 // Hook for programmatic event and pageview tracking
 export const useUmami = () => {
   const track = useCallback(
-    (eventName: string, eventData?: Record<string, any>) => {
+    (
+      eventName: string,
+      eventData?: Record<string, any>,
+      options?: EventOptions
+    ) => {
       withTracker((tracker, queuedOn) => {
-        if (queuedOn) {
+        if (queuedOn || options) {
           tracker.track(defaults => ({
-            ...restorePage(defaults, queuedOn),
+            ...buildPayload(restorePage(defaults, queuedOn), options ?? {}),
             name: eventName,
             data: eventData,
           }));
@@ -409,10 +647,7 @@ export const useUmami = () => {
       // Umami sends a plain object as is, without the website ID, and the
       // server rejects it. The callback form lets us extend its defaults.
       tracker.track(defaults =>
-        buildPageviewPayload(
-          restorePage(defaults, queuedOn),
-          pageviewData ?? {}
-        )
+        buildPayload(restorePage(defaults, queuedOn), pageviewData ?? {})
       );
     });
   }, []);
@@ -461,6 +696,13 @@ export const useUmami = () => {
     []
   );
 
+  const captureException = useCallback(
+    (error: unknown, options?: ErrorCaptureOptions) => {
+      withTracker(tracker => tracker.captureException?.(error, options));
+    },
+    []
+  );
+
   return useMemo(
     () => ({
       track,
@@ -468,8 +710,16 @@ export const useUmami = () => {
       trackPageviewAsync,
       trackPageviewWithUTM,
       identify,
+      captureException,
     }),
-    [track, trackPageview, trackPageviewAsync, trackPageviewWithUTM, identify]
+    [
+      track,
+      trackPageview,
+      trackPageviewAsync,
+      trackPageviewWithUTM,
+      identify,
+      captureException,
+    ]
   );
 };
 
