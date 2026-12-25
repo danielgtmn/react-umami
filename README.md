@@ -34,22 +34,33 @@ The component renders nothing — it only injects the Umami tracking script.
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
-| `url` | `string` | `UMAMI_URL` env var | Your Umami instance URL |
-| `websiteId` | `string` | `UMAMI_ID` env var | Your website tracking ID |
+| `url` | `string` | — | Your Umami instance URL |
+| `websiteId` | `string` | — | Your website tracking ID |
 | `debug` | `boolean` | `false` | Log debug info to console |
 | `lazyLoad` | `boolean` | `false` | Load script on first user interaction |
 | `onlyInProduction` | `boolean` | `true` | Skip loading in development |
 | `domains` | `string[]` | — | Restrict tracking to specific domains |
 | `scriptAttributes` | `Record<string, string>` | — | Additional `<script>` attributes |
 
-All props can also be set via environment variables:
+### Environment Variables
 
-```env
-UMAMI_URL=https://analytics.example.com
-UMAMI_ID=your-website-id
-UMAMI_DEBUG=false
-UMAMI_LAZY_LOAD=true
+Pass your values as props. Next.js and Vite only expose environment variables to the browser if they have a public prefix and your own code reads them by name:
+
+```tsx
+// Next.js
+<UmamiAnalytics
+  url={process.env.NEXT_PUBLIC_UMAMI_URL}
+  websiteId={process.env.NEXT_PUBLIC_UMAMI_ID}
+/>
+
+// Vite
+<UmamiAnalytics
+  url={import.meta.env.VITE_UMAMI_URL}
+  websiteId={import.meta.env.VITE_UMAMI_ID}
+/>
 ```
+
+If your bundler provides the full `process.env` object in the browser, the component falls back to `UMAMI_URL`, `UMAMI_ID`, `UMAMI_DEBUG` and `UMAMI_LAZY_LOAD`.
 
 ## Event Tracking
 
@@ -93,6 +104,8 @@ trackPageviewWithUTM({
 });
 ```
 
+Umami reads UTM parameters from the page URL, so they are added to the query string of the tracked URL. The address bar does not change.
+
 ### Async UTM Fetching
 
 Fetch UTM parameters from your backend before tracking:
@@ -104,6 +117,8 @@ const fetchUTM: UTMFetcher = async (utmId) => {
   const res = await fetch(`/api/utm/${utmId}`);
   return res.json();
 };
+
+const { trackPageviewAsync } = useUmami();
 
 // Fetches UTM data, then tracks the pageview
 // Falls back to basic pageview if the fetch fails
@@ -140,6 +155,8 @@ To manually control pageview tracking, disable Umami's auto-tracking:
 ## Framework Examples
 
 ### Next.js (App Router)
+
+The component works directly in a server component such as the root layout. `useUmami` needs a client component (`'use client'`).
 
 ```tsx
 // app/layout.tsx
