@@ -2,7 +2,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, renderHook } from '@testing-library/react';
-import UmamiAnalytics, { useUmami } from '../index';
+import UmamiAnalytics, {
+  useUmami,
+  type BeforeSend,
+  type UmamiAnalyticsProps,
+} from '../index';
 
 // Runs the real Umami tracker, so a wrong call signature shows up in the request.
 const trackerSource = readFileSync(
@@ -225,6 +229,150 @@ describe('with the real Umami tracker', () => {
       load();
 
       expect(sentRequests()).toHaveLength(100);
+    });
+  });
+
+  describe('tracker settings', () => {
+    const renderWith = (props: UmamiAnalyticsProps) => {
+      const element = (extra: UmamiAnalyticsProps = {}) => (
+        <UmamiAnalytics
+          url="https://umami.test"
+          websiteId={WEBSITE_ID}
+          autoTrack={false}
+          {...props}
+          {...extra}
+        />
+      );
+      const { rerender } = render(element());
+      startTracker();
+      return {
+        ...renderHook(() => useUmami()).result.current,
+        update: (extra: UmamiAnalyticsProps) => rerender(element(extra)),
+      };
+    };
+    const flushPromises = () => new Promise(done => setTimeout(done));
+
+    it('applies them to the requests', () => {
+      const { trackPageview } = renderWith({
+        hostUrl: 'https://collect.test/',
+        tag: 'variant-a',
+        excludeSearch: true,
+        distinctId: 'user-1',
+        fetchCredentials: 'include',
+      });
+      trackPageview();
+
+      const [identify, pageview] = sentRequests();
+      expect(identify).toMatchObject({
+        url: 'https://collect.test/api/send',
+        type: 'identify',
+      });
+      expect(pageview.payload).toMatchObject({
+        tag: 'variant-a',
+        id: 'user-1',
+      });
+      expect(new URL(pageview.payload.url).search).toBe('');
+      expect(fetchMock.mock.calls[0][1].credentials).toBe('include');
+    });
+
+    it('only sets attributes for settings in use', () => {
+      renderWith({ tag: undefined, errors: false });
+
+      expect(
+        document.querySelector('script')?.getAttributeNames().sort()
+      ).toEqual([
+        'data-auto-track',
+        'data-errors',
+        'data-website-id',
+        'defer',
+        'src',
+      ]);
+    });
+
+    it('lets scriptAttributes win', () => {
+      renderWith({
+        tag: 'prop',
+        scriptAttributes: { 'data-tag': 'attribute' },
+      });
+
+      expect(document.querySelector('script')?.dataset.tag).toBe('attribute');
+    });
+
+    it('changes and drops data with beforeSend', async () => {
+      const beforeSend: BeforeSend = (type, payload) =>
+        payload.name === 'secret' ? null : { ...payload, title: type };
+      const { track } = renderWith({ beforeSend });
+      track('secret');
+      track('public');
+      await flushPromises();
+
+      expect(sentRequests()).toHaveLength(1);
+      expect(sentRequests()[0].payload).toMatchObject({
+        name: 'public',
+        title: 'event',
+      });
+    });
+
+    it('uses the latest beforeSend, also if it was added later', async () => {
+      const { track, update } = renderWith({});
+      update({ beforeSend: () => null });
+      track('dropped');
+      await flushPromises();
+      expect(sentRequests()).toHaveLength(0);
+
+      update({ beforeSend: (_type, payload) => payload });
+      track('sent');
+      await flushPromises();
+      expect(sentRequests()).toHaveLength(1);
+
+      update({ beforeSend: undefined });
+      track('sent-too');
+      await flushPromises();
+      expect(sentRequests()).toHaveLength(2);
+    });
+
+    it('sends events with their own url and time', () => {
+      const { track } = renderWith({});
+      track(
+        'imported',
+        { a: 1 },
+        { url: '/other', timestamp: new Date('2026-01-01T00:00:00.500Z') }
+      );
+
+      expect(sentRequests()[0].payload).toMatchObject({
+        website: WEBSITE_ID,
+        name: 'imported',
+        data: { a: 1 },
+        url: '/other',
+        timestamp: 1767225600,
+      });
+    });
+
+    it('reports errors', async () => {
+      const { captureException } = renderWith({
+        errors: true,
+        release: '1.2.3',
+      });
+      captureException(new Error('Checkout failed'), {
+        tags: { feature: 'checkout' },
+      });
+      await flushPromises();
+
+      expect(sentRequests()[0]).toMatchObject({
+        type: 'error',
+        payload: {
+          message: 'Checkout failed',
+          release: '1.2.3',
+          tags: { feature: 'checkout' },
+        },
+      });
+    });
+
+    it('ignores captureException on older Umami versions', () => {
+      (window as any).umami = { track: vi.fn(), identify: vi.fn() };
+      const { captureException } = renderHook(() => useUmami()).result.current;
+
+      expect(() => captureException(new Error('x'))).not.toThrow();
     });
   });
 });

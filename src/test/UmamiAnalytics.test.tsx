@@ -380,6 +380,80 @@ describe('UmamiAnalytics', () => {
     );
   });
 
+  describe('Script Name', () => {
+    it.each(['stats.js', '/stats.js'])('loads %s', scriptName => {
+      render(
+        <UmamiAnalytics
+          url="https://test.com"
+          websiteId="test-id"
+          scriptName={scriptName}
+        />
+      );
+
+      expect(document.querySelector('script')?.getAttribute('src')).toBe(
+        'https://test.com/stats.js'
+      );
+    });
+  });
+
+  describe('Recorder', () => {
+    const props = { url: 'https://test.com', websiteId: 'test-id' };
+    const recorders = () =>
+      document.querySelectorAll('script[src="https://test.com/recorder.js"]');
+    const finishLoading = () => {
+      (window as any).umami = mockUmami;
+      document
+        .querySelector('script[src$="/script.js"]')
+        ?.dispatchEvent(new Event('load'));
+    };
+
+    beforeEach(() => {
+      (window as any).umami = undefined;
+    });
+
+    it('is not loaded by default', () => {
+      render(<UmamiAnalytics {...props} />);
+      finishLoading();
+
+      expect(recorders()).toHaveLength(0);
+    });
+
+    it('is loaded once, after the tracker', () => {
+      render(
+        <>
+          <UmamiAnalytics {...props} recorder hostUrl="https://collect.test" />
+          <UmamiAnalytics {...props} recorder />
+        </>
+      );
+      expect(recorders()).toHaveLength(0);
+
+      finishLoading();
+      expect(recorders()).toHaveLength(1);
+      expect(recorders()[0].getAttribute('data-website-id')).toBe('test-id');
+      expect(recorders()[0].getAttribute('data-host-url')).toBe(
+        'https://collect.test'
+      );
+    });
+
+    it('can be turned on later, for example after consent', () => {
+      const { rerender } = render(<UmamiAnalytics {...props} lazyLoad />);
+      document.dispatchEvent(new Event('click'));
+      finishLoading();
+      expect(recorders()).toHaveLength(0);
+
+      rerender(<UmamiAnalytics {...props} lazyLoad recorder />);
+      expect(recorders()).toHaveLength(1);
+    });
+
+    it('is not loaded if it was turned off before the tracker was ready', () => {
+      const { rerender } = render(<UmamiAnalytics {...props} recorder />);
+      rerender(<UmamiAnalytics {...props} recorder={false} />);
+      finishLoading();
+
+      expect(recorders()).toHaveLength(0);
+    });
+  });
+
   describe('Error Handling', () => {
     it('does not load script when url is missing', () => {
       const originalWarn = console.warn;
